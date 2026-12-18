@@ -9,8 +9,7 @@ import {
 import {
   DEFAULT_MEAL_ALLOWANCE,
   DEFAULT_DELIVERY_ALLOWANCE,
-  hasActiveRestaurantContract,
-  hasActiveDeliveryContract,
+  approveContractRequestTransaction,
 } from "../../helpers/contracts.js";
 import { COMPANY_CONTACT } from "../../config/company.js";
 import {
@@ -1302,89 +1301,60 @@ export function setupAdminHandler(bot: Telegraf<Context>, ADMIN_IDS: number[]) {
     if (!(await requireAdmin(ctx))) return;
     const reqId = Number(ctx.match[1]);
 
-    const res = await db.execute({
-      sql: "SELECT * FROM contract_requests WHERE id = ?",
-      args: [reqId],
-    });
-    const r = res.rows[0];
+    const result = await approveContractRequestTransaction(reqId);
 
-    if (!r) return ctx.reply("⚠️ Contract request not found.");
-    if (r.status === "approved") {
+    if (result.status === "not_found") {
+      return ctx.reply("⚠️ Contract request not found.");
+    }
+    if (result.status === "already_approved") {
       return ctx.editMessageText(`✅ *Contract Request #${reqId} was already approved.*`, { parse_mode: "Markdown" });
     }
-    if (r.status === "rejected") {
+    if (result.status === "already_rejected") {
       return ctx.editMessageText(`❌ *Contract Request #${reqId} was already rejected.*`, { parse_mode: "Markdown" });
     }
+    if (result.status === "already_active_request") {
+      return ctx.editMessageText(`ℹ️ *Contract Request #${reqId} was already marked active.*`, { parse_mode: "Markdown" });
+    }
+    if (result.status === "already_processed") {
+      return ctx.editMessageText(`ℹ️ *Contract Request #${reqId} is already ${result.existingStatus}.*`, { parse_mode: "Markdown" });
+    }
+    if (result.status === "already_active") {
+      const label =
+        result.requestType === "food_contract"
+          ? `food contract for *${result.restaurantName || "this restaurant"}*`
+          : `delivery contract`;
+      return ctx.editMessageText(
+        `ℹ️ *Customer already has an active ${label} (${result.remaining} remaining).*`,
+        { parse_mode: "Markdown" }
+      );
+    }
 
-    const telegramId = Number(r.telegram_id);
-
-    if (r.request_type === "food_contract") {
-      // Check duplicate active contract first
-      const hasActive = await hasActiveRestaurantContract(telegramId, r.restaurant_id ? Number(r.restaurant_id) : null);
-      if (hasActive) {
-        await db.execute({
-          sql: "UPDATE contract_requests SET status = 'already_active' WHERE id = ?",
-          args: [reqId],
-        });
-        return ctx.editMessageText(`ℹ️ *Customer already has an active food contract for this restaurant.*`, { parse_mode: "Markdown" });
-      }
-
-      await db.execute({
-        sql: `INSERT INTO restaurant_contracts (telegram_id, restaurant_id, restaurant_name, remaining_meals, is_active)
-              VALUES (?, ?, ?, ?, 1)`,
-        args: [
-          telegramId,
-          r.restaurant_id ? Number(r.restaurant_id) : null,
-          String(r.restaurant_name || "Custom Restaurant"),
-          DEFAULT_MEAL_ALLOWANCE,
-        ],
-      });
-
+    if (result.requestType === "food_contract") {
       try {
         await bot.telegram.sendMessage(
-          telegramId,
-          `🎉 *Food Contract Approved!*\n\nYour food contract request for *${r.restaurant_name || "Restaurant"}* (${DEFAULT_MEAL_ALLOWANCE} meals) has been approved by admin!`,
+          result.telegramId,
+          `🎉 *Food Contract Approved!*\n\n` +
+            `Your food contract request for *${result.restaurantName || "Restaurant"}* (*${result.allowance} meals*) has been approved and activated!\n\n` +
+            `If you have an order open, tap *🔄 Check Approval / Use Contract* — or start a new order with *🍽️ Order Food*.`,
           { parse_mode: "Markdown" }
         );
       } catch (e) { }
     } else {
-      // Check duplicate active contract first (only blocks if remaining_deliveries > 0)
-      const hasActive = await hasActiveDeliveryContract(telegramId);
-      if (hasActive) {
-        await db.execute({
-          sql: "UPDATE contract_requests SET status = 'already_active' WHERE id = ?",
-          args: [reqId],
-        });
-        return ctx.editMessageText(`ℹ️ *Customer already has an active delivery contract.*`, { parse_mode: "Markdown" });
-      }
-
-      // Close any exhausted contracts before activating the new 30-delivery contract
-      await db.execute({
-        sql: `UPDATE delivery_contracts SET is_active = 0 WHERE telegram_id = ? AND is_active = 1 AND remaining_deliveries <= 0`,
-        args: [telegramId],
-      });
-
-      await db.execute({
-        sql: `INSERT INTO delivery_contracts (telegram_id, campus, remaining_deliveries, is_active)
-              VALUES (?, ?, ?, 1)`,
-        args: [telegramId, String(r.campus || ""), DEFAULT_DELIVERY_ALLOWANCE],
-      });
-
       try {
         await bot.telegram.sendMessage(
-          telegramId,
-          `🎉 *Delivery Contract Approved!*\n\nYour delivery contract request (${DEFAULT_DELIVERY_ALLOWANCE} deliveries) has been approved by admin!`,
+          result.telegramId,
+          `🎉 *Delivery Contract Approved!*\n\n` +
+            `Your delivery contract request (*${result.allowance} deliveries*) has been approved and activated!\n\n` +
+            `If you have an order open, tap *🔄 Check Approval / Use Contract* — or start a new order with *🍽️ Order Food*.`,
           { parse_mode: "Markdown" }
         );
       } catch (e) { }
     }
 
-    await db.execute({
-      sql: "UPDATE contract_requests SET status = 'approved' WHERE id = ?",
-      args: [reqId],
-    });
-
-    await ctx.editMessageText(`✅ *Contract Request #${reqId} Approved and Activated!*`, { parse_mode: "Markdown" });
+    await ctx.editMessageText(
+      `✅ *Contract Request #${reqId} Approved and Activated (${result.allowance} units)!*`,
+      { parse_mode: "Markdown" }
+    );
   });
 
   bot.action(/^(?:admin_req_reject|reject_contract_req)_(\d+)$/, async (ctx) => {
@@ -1398,7 +1368,20 @@ export function setupAdminHandler(bot: Telegraf<Context>, ADMIN_IDS: number[]) {
     });
     const r = res.rows[0];
 
-    if (r && r.telegram_id) {
+    if (!r) return ctx.reply("⚠️ Contract request not found.");
+    if (r.status !== "pending") {
+      return ctx.editMessageText(`ℹ️ *Contract Request #${reqId} was already ${r.status}.*`, { parse_mode: "Markdown" });
+    }
+
+    const updRes = await db.execute({
+      sql: "UPDATE contract_requests SET status = 'rejected' WHERE id = ? AND status = 'pending'",
+      args: [reqId],
+    });
+    if (updRes.rowsAffected !== 1) {
+      return ctx.editMessageText(`ℹ️ *Contract Request #${reqId} was already processed.*`, { parse_mode: "Markdown" });
+    }
+
+    if (r.telegram_id) {
       try {
         await bot.telegram.sendMessage(
           Number(r.telegram_id),
@@ -1408,10 +1391,6 @@ export function setupAdminHandler(bot: Telegraf<Context>, ADMIN_IDS: number[]) {
       } catch (e) { }
     }
 
-    await db.execute({
-      sql: "UPDATE contract_requests SET status = 'rejected' WHERE id = ?",
-      args: [reqId],
-    });
     await ctx.editMessageText(`❌ *Contract Request #${reqId} Rejected.*`, { parse_mode: "Markdown" });
   });
 

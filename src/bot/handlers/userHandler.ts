@@ -138,6 +138,7 @@ export interface PlaceNormalOrderParams {
 export interface PlaceNormalOrderResult {
   orderId: number;
   remainingDeliveries?: number;
+  remainingMeals?: number;
 }
 
 export async function executeNormalOrderTransaction(
@@ -148,6 +149,7 @@ export async function executeNormalOrderTransaction(
 
   try {
     // 1. Decrement restaurant contract meals if applicable
+    let remainingMeals: number | undefined;
     if (params.hasRestaurantContract) {
       const totalMeals = params.foods.reduce((acc, f) => acc + f.quantity, 0);
       const hasRestId =
@@ -162,16 +164,19 @@ export async function executeNormalOrderTransaction(
 
       if (hasRestId) {
         restSql = `UPDATE restaurant_contracts
-              SET remaining_meals = remaining_meals - ?
+              SET remaining_meals = remaining_meals - ?,
+                  is_active = CASE WHEN remaining_meals - ? <= 0 THEN 0 ELSE 1 END
               WHERE id = (
                 SELECT id FROM restaurant_contracts
                 WHERE telegram_id = ?
                   AND is_active = 1
-                  AND (restaurant_id = ? OR restaurant_name = ?)
+                  AND (restaurant_id = ? OR LOWER(TRIM(restaurant_name)) = LOWER(TRIM(?)))
                   AND remaining_meals >= ?
+                ORDER BY id DESC
                 LIMIT 1
               )`;
         restArgs = [
+          totalMeals,
           totalMeals,
           params.userId,
           Number(params.restaurantId),
@@ -180,16 +185,18 @@ export async function executeNormalOrderTransaction(
         ];
       } else if (restaurantName) {
         restSql = `UPDATE restaurant_contracts
-              SET remaining_meals = remaining_meals - ?
+              SET remaining_meals = remaining_meals - ?,
+                  is_active = CASE WHEN remaining_meals - ? <= 0 THEN 0 ELSE 1 END
               WHERE id = (
                 SELECT id FROM restaurant_contracts
                 WHERE telegram_id = ?
                   AND is_active = 1
-                  AND restaurant_name = ?
+                  AND LOWER(TRIM(restaurant_name)) = LOWER(TRIM(?))
                   AND remaining_meals >= ?
+                ORDER BY id DESC
                 LIMIT 1
               )`;
-        restArgs = [totalMeals, params.userId, restaurantName, totalMeals];
+        restArgs = [totalMeals, totalMeals, params.userId, restaurantName, totalMeals];
       } else {
         throw new Error("Insufficient restaurant contract balance or no active contract found.");
       }
@@ -202,6 +209,22 @@ export async function executeNormalOrderTransaction(
       if (restRes.rowsAffected === 0) {
         throw new Error("Insufficient restaurant contract balance or no active contract found.");
       }
+
+      const remMealsRes = await tx.execute({
+        sql: hasRestId
+          ? `SELECT remaining_meals FROM restaurant_contracts
+             WHERE telegram_id = ? AND is_active = 1 AND remaining_meals > 0
+               AND (restaurant_id = ? OR LOWER(TRIM(restaurant_name)) = LOWER(TRIM(?)))
+             ORDER BY id DESC LIMIT 1`
+          : `SELECT remaining_meals FROM restaurant_contracts
+             WHERE telegram_id = ? AND is_active = 1 AND remaining_meals > 0
+               AND LOWER(TRIM(restaurant_name)) = LOWER(TRIM(?))
+             ORDER BY id DESC LIMIT 1`,
+        args: hasRestId
+          ? [params.userId, Number(params.restaurantId), restaurantName || ""]
+          : [params.userId, restaurantName || ""],
+      });
+      remainingMeals = remMealsRes.rows[0] ? Number(remMealsRes.rows[0].remaining_meals) : 0;
     }
 
     // 2. Decrement delivery contract units if applicable
@@ -215,6 +238,7 @@ export async function executeNormalOrderTransaction(
               WHERE id = (
                 SELECT id FROM delivery_contracts
                 WHERE telegram_id = ? AND is_active = 1 AND remaining_deliveries >= ?
+                ORDER BY id DESC
                 LIMIT 1
               )`,
         args: [totalItems, totalItems, params.userId, totalItems],
@@ -225,7 +249,9 @@ export async function executeNormalOrderTransaction(
       }
 
       const remRes = await tx.execute({
-        sql: `SELECT remaining_deliveries FROM delivery_contracts WHERE telegram_id = ? AND is_active = 1 LIMIT 1`,
+        sql: `SELECT remaining_deliveries FROM delivery_contracts
+              WHERE telegram_id = ? AND is_active = 1 AND remaining_deliveries > 0
+              ORDER BY id DESC LIMIT 1`,
         args: [params.userId],
       });
       remainingDeliveries = remRes.rows[0] ? Number(remRes.rows[0].remaining_deliveries) : 0;
@@ -273,7 +299,7 @@ export async function executeNormalOrderTransaction(
 
     // 5. Commit transaction
     await tx.commit();
-    return { orderId, remainingDeliveries };
+    return { orderId, remainingDeliveries, remainingMeals };
   } catch (txErr) {
     if (!tx.closed) {
       await tx.rollback().catch(() => {});
@@ -429,13 +455,7 @@ export function handleUserFlow(
         state.restaurantId = undefined;
         state.step = "ask_restaurant_contract";
 
-        return ctx.reply(
-          `*${state.restaurant}*\n\nDo you have a food contract with this restaurant?`,
-          {
-            parse_mode: "Markdown",
-            reply_markup: restaurantContractKeyboard.reply_markup,
-          }
-        );
+        return applyOrPromptRestaurantContract(ctx, state, false);
       }
 
       if (state.step === "custom_food_name" && isTextMessage(msg)) {
@@ -998,13 +1018,7 @@ export function handleUserFlow(
     state.restaurant = String(restaurant.name);
     state.step = "ask_restaurant_contract";
 
-    await ctx.editMessageText(
-      `*${restaurant.name}*\n\nDo you have a food contract with this restaurant?`,
-      {
-        parse_mode: "Markdown",
-        reply_markup: restaurantContractKeyboard.reply_markup,
-      }
-    );
+    return applyOrPromptRestaurantContract(ctx, state, true);
   });
 
   // Custom restaurant
@@ -1020,45 +1034,175 @@ export function handleUserFlow(
     await ctx.reply("✏️ Please type the name of your restaurant:");
   });
 
-  // Restaurant Food Contract choice
-  bot.action("rest_contract_yes", async (ctx) => {
-    ctx.answerCbQuery().catch(() => {});
-    const userId = ctx.from!.id;
-    const state = userState.get(userId);
-    if (!state) return;
+  async function editOrReplyMarkdown(
+    ctx: Context,
+    text: string,
+    replyMarkup: any,
+    editExisting: boolean
+  ) {
+    if (editExisting && ctx.callbackQuery) {
+      try {
+        return await ctx.editMessageText(text, {
+          parse_mode: "Markdown",
+          reply_markup: replyMarkup,
+        });
+      } catch {
+        return await ctx.reply(text, {
+          parse_mode: "Markdown",
+          reply_markup: replyMarkup,
+        });
+      }
+    }
+    return await ctx.reply(text, {
+      parse_mode: "Markdown",
+      reply_markup: replyMarkup,
+    });
+  }
 
+  async function hasPendingFoodContractRequest(
+    userId: number,
+    restaurantId?: string | number,
+    restaurantName?: string
+  ): Promise<boolean> {
+    const numericId =
+      restaurantId !== undefined && restaurantId !== null && restaurantId !== ""
+        ? Number(restaurantId)
+        : NaN;
+    const trimmedName = restaurantName ? restaurantName.trim() : "";
+
+    let sql =
+      "SELECT id FROM contract_requests WHERE telegram_id = ? AND request_type = 'food_contract' AND status = 'pending'";
+    const args: any[] = [userId];
+
+    if (!isNaN(numericId) && numericId > 0 && trimmedName) {
+      sql += " AND (restaurant_id = ? OR LOWER(TRIM(restaurant_name)) = LOWER(TRIM(?)))";
+      args.push(numericId, trimmedName);
+    } else if (!isNaN(numericId) && numericId > 0) {
+      sql += " AND restaurant_id = ?";
+      args.push(numericId);
+    } else if (trimmedName) {
+      sql += " AND LOWER(TRIM(restaurant_name)) = LOWER(TRIM(?))";
+      args.push(trimmedName);
+    }
+
+    sql += " LIMIT 1";
+    const res = await db.execute({ sql, args });
+    return res.rows.length > 0;
+  }
+
+  async function applyOrPromptRestaurantContract(
+    ctx: Context,
+    state: UserState,
+    editExisting: boolean
+  ) {
+    const userId = ctx.from!.id;
     const contract = await checkRestaurantContract(
       userId,
       state.restaurantId,
       state.restaurant
     );
 
-    if (contract) {
+    const totalItems = state.foods.reduce((acc, f) => acc + f.quantity, 0);
+    const hasSelectedFoods = totalItems > 0;
+
+    if (contract && (!hasSelectedFoods || Number(contract.remaining_meals) >= totalItems)) {
       state.hasRestaurantContract = true;
+
+      if (hasSelectedFoods) {
+        state.step = "ask_delivery_contract";
+        return applyOrPromptDeliveryContract(ctx, state, editExisting);
+      }
+
       state.step = "select_meal_type";
-
-      await ctx.editMessageText(
-        `✅ *Food contract verified for ${state.restaurant}!*\n\nPlease select meal type:`,
-        {
-          parse_mode: "Markdown",
-          reply_markup: mealTypeKeyboard.reply_markup,
-        }
+      return editOrReplyMarkdown(
+        ctx,
+        `✅ *Food Contract Active for ${escapeMarkdown(state.restaurant)}!*\n\n` +
+          `📊 Balance: *${contract.remaining_meals} meals remaining*\n\n` +
+          `Please select meal type:`,
+        mealTypeKeyboard.reply_markup,
+        editExisting
       );
-    } else {
-      state.hasRestaurantContract = false;
-      const kb = Markup.inlineKeyboard([
-        [Markup.button.callback("📩 Request Food Contract", "req_rest_contract")],
-        [Markup.button.callback("Continue without Contract", "continue_no_rest_contract")],
-      ]);
+    }
 
-      await ctx.editMessageText(
-        `⚠️ *You do not have an active food contract with ${state.restaurant || "this restaurant"}.*`,
+    state.hasRestaurantContract = false;
+    const isPending = await hasPendingFoodContractRequest(
+      userId,
+      state.restaurantId,
+      state.restaurant
+    );
+
+    if (isPending) {
+      const kb = Markup.inlineKeyboard([
+        [Markup.button.callback("🔄 Check Approval / Use Contract", "rest_contract_yes")],
+        [Markup.button.callback("➡️ Continue without Contract", "continue_no_rest_contract")],
+      ]);
+      return editOrReplyMarkdown(
+        ctx,
+        `⏳ *Your food contract request for ${escapeMarkdown(state.restaurant || "this restaurant")} is pending admin approval.*\n\n` +
+          `Once approved, tap *Check Approval / Use Contract* below, or continue without a contract.`,
+        kb.reply_markup,
+        editExisting
+      );
+    }
+
+    if (contract && hasSelectedFoods) {
+      const kb = Markup.inlineKeyboard([
+        [Markup.button.callback("📩 Request New Food Contract", "req_rest_contract")],
+        [Markup.button.callback("Continue without Food Contract", "continue_no_rest_contract")],
+      ]);
+      return editOrReplyMarkdown(
+        ctx,
+        `⚠️ *Insufficient food contract balance for ${escapeMarkdown(state.restaurant)}.*\n\n` +
+          `Your contract has *${contract.remaining_meals} meals remaining*, but your order contains *${totalItems} items* (${totalItems} required).`,
+        kb.reply_markup,
+        editExisting
+      );
+    }
+
+    if (!editExisting) {
+      return ctx.reply(
+        `*${escapeMarkdown(state.restaurant)}*\n\nDo you have a food contract with this restaurant?`,
         {
           parse_mode: "Markdown",
-          reply_markup: kb.reply_markup,
+          reply_markup: restaurantContractKeyboard.reply_markup,
         }
       );
     }
+
+    if (ctx.callbackQuery && (getCallbackData(ctx) || "").startsWith("restaurant_")) {
+      return editOrReplyMarkdown(
+        ctx,
+        `*${escapeMarkdown(state.restaurant)}*\n\nDo you have a food contract with this restaurant?`,
+        restaurantContractKeyboard.reply_markup,
+        true
+      );
+    }
+
+    const kb = Markup.inlineKeyboard([
+      [Markup.button.callback("📩 Request Food Contract", "req_rest_contract")],
+      [Markup.button.callback("Continue without Contract", "continue_no_rest_contract")],
+    ]);
+    return editOrReplyMarkdown(
+      ctx,
+      `⚠️ *You do not have an active food contract with ${escapeMarkdown(state.restaurant || "this restaurant")} (0 meals remaining).*`,
+      kb.reply_markup,
+      editExisting
+    );
+  }
+
+  // Restaurant Food Contract choice
+  bot.action("rest_contract_yes", async (ctx) => {
+    ctx.answerCbQuery().catch(() => {});
+    const userId = ctx.from!.id;
+    const state = userState.get(userId);
+    if (!state) {
+      return ctx.reply(
+        "⚠️ Session expired. Please tap *🍽️ Order Food* to start a new order (any approved contract is saved in your account).",
+        { parse_mode: "Markdown" }
+      );
+    }
+
+    return applyOrPromptRestaurantContract(ctx, state, true);
   });
 
   bot.action("rest_contract_no", async (ctx) => {
@@ -1086,14 +1230,17 @@ export function handleUserFlow(
     if (!state) return;
 
     state.hasRestaurantContract = false;
-    state.step = "select_meal_type";
+    if (state.foods.length > 0) {
+      state.step = "ask_delivery_contract";
+      return applyOrPromptDeliveryContract(ctx, state, true);
+    }
 
-    await ctx.editMessageText(
-      `*${state.restaurant || "Selected Restaurant"}*\n\nPlease select meal type:`,
-      {
-        parse_mode: "Markdown",
-        reply_markup: mealTypeKeyboard.reply_markup,
-      }
+    state.step = "select_meal_type";
+    await editOrReplyMarkdown(
+      ctx,
+      `*${escapeMarkdown(state.restaurant || "Selected Restaurant")}*\n\nPlease select meal type:`,
+      mealTypeKeyboard.reply_markup,
+      true
     );
   });
 
@@ -1101,9 +1248,34 @@ export function handleUserFlow(
     ctx.answerCbQuery().catch(() => {});
     const userId = ctx.from!.id;
     const state = userState.get(userId);
-    if (!state) return;
+    if (!state) {
+      return ctx.reply(
+        "⚠️ Session expired. Please tap *🍽️ Order Food* to start a new order.",
+        { parse_mode: "Markdown" }
+      );
+    }
 
     try {
+      const kb = Markup.inlineKeyboard([
+        [Markup.button.callback("🔄 Check Approval / Use Contract", "rest_contract_yes")],
+        [Markup.button.callback("➡️ Continue without Contract", "continue_no_rest_contract")],
+      ]);
+
+      const existingPending = await hasPendingFoodContractRequest(
+        userId,
+        state.restaurantId,
+        state.restaurant
+      );
+      if (existingPending) {
+        return editOrReplyMarkdown(
+          ctx,
+          `⏳ *Your food contract request for ${escapeMarkdown(state.restaurant || "this restaurant")} is already pending admin approval.*\n\n` +
+            `Once approved, tap *Check Approval / Use Contract* below, or continue without a contract.`,
+          kb.reply_markup,
+          true
+        );
+      }
+
       const usernameTag = ctx.from?.username ? `@${ctx.from.username}` : "N/A";
 
       const insertRes = await db.execute({
@@ -1150,18 +1322,13 @@ export function handleUserFlow(
       }
 
       state.hasRestaurantContract = false;
-      state.step = "select_meal_type";
 
-      const kb = Markup.inlineKeyboard([
-        [Markup.button.callback("➡️ Continue Ordering", "continue_no_rest_contract")],
-      ]);
-
-      await ctx.editMessageText(
-        `📩 *Your Food Contract Request for ${state.restaurant} has been submitted!*\n\nOur admin team will review it. You can continue ordering without a contract for now:`,
-        {
-          parse_mode: "Markdown",
-          reply_markup: kb.reply_markup,
-        }
+      return editOrReplyMarkdown(
+        ctx,
+        `📩 *Your Food Contract Request for ${escapeMarkdown(state.restaurant)} has been submitted!*\n\n` +
+          `Once admin approves it (30 meals), tap *Check Approval / Use Contract* below, or continue without a contract.`,
+        kb.reply_markup,
+        true
       );
     } catch (err) {
       console.error("Request food contract error:", err);
@@ -1536,20 +1703,9 @@ export function handleUserFlow(
     const totalItems = state.foods.reduce((acc, f) => acc + f.quantity, 0);
     const contract = await checkDeliveryContract(userId);
 
-    const sendOrEdit = async (text: string, replyMarkup: any) => {
-      if (editExisting && ctx.callbackQuery) {
-        return ctx.editMessageText(text, { parse_mode: "Markdown", reply_markup: replyMarkup });
-      }
-      return ctx.reply(text, { parse_mode: "Markdown", reply_markup: replyMarkup });
-    };
-
     if (contract && Number(contract.remaining_deliveries) >= totalItems) {
       state.hasDeliveryContract = true;
-      await ctx.reply(
-        `🎫 *Delivery Contract Active!*\n\n📊 Balance: *${contract.remaining_deliveries} deliveries remaining*\n🚚 Order contains: *${totalItems} food items* (${totalItems} deliveries will be deducted)`,
-        { parse_mode: "Markdown" }
-      );
-      return showOrderSummary(ctx, state);
+      return showOrderSummary(ctx, state, editExisting);
     }
 
     state.hasDeliveryContract = false;
@@ -1560,9 +1716,11 @@ export function handleUserFlow(
         [Markup.button.callback("🔄 Check Approval / Use Contract", "del_contract_yes")],
         [Markup.button.callback("➡️ Continue without Contract", "continue_no_del_contract")],
       ]);
-      return sendOrEdit(
+      return editOrReplyMarkdown(
+        ctx,
         "⏳ *Your delivery contract request is pending admin approval.*\n\nOnce approved, tap *Check Approval / Use Contract* below, or continue with normal delivery.",
-        kb.reply_markup
+        kb.reply_markup,
+        editExisting
       );
     }
 
@@ -1571,9 +1729,11 @@ export function handleUserFlow(
         [Markup.button.callback("📩 Request New Contract", "req_del_contract")],
         [Markup.button.callback("Continue with Normal Delivery", "continue_no_del_contract")],
       ]);
-      return sendOrEdit(
+      return editOrReplyMarkdown(
+        ctx,
         `⚠️ *Insufficient delivery contract balance.*\n\nYour contract has *${contract.remaining_deliveries} deliveries remaining*, but your order contains *${totalItems} food items* (${totalItems} required).`,
-        kb.reply_markup
+        kb.reply_markup,
+        editExisting
       );
     }
 
@@ -1588,10 +1748,15 @@ export function handleUserFlow(
       [Markup.button.callback("📩 Request Delivery Contract", "req_del_contract")],
       [Markup.button.callback("Continue without Contract", "continue_no_del_contract")],
     ]);
-    return sendOrEdit("⚠️ *You do not have an active delivery contract (0 remaining).*", kb.reply_markup);
+    return editOrReplyMarkdown(
+      ctx,
+      "⚠️ *You do not have an active delivery contract (0 remaining).*",
+      kb.reply_markup,
+      editExisting
+    );
   }
 
-  // Done Selecting Foods -> Auto-apply active delivery contract or ask
+  // Done Selecting Foods -> Verify food contract balance (if used) & auto-apply delivery contract or ask
   bot.action("done_food", async (ctx) => {
     ctx.answerCbQuery().catch(() => {});
     const userId = ctx.from!.id;
@@ -1599,6 +1764,19 @@ export function handleUserFlow(
 
     if (!state || state.foods.length === 0) {
       return ctx.reply("⚠️ Please select at least one food item before continuing.");
+    }
+
+    if (state.hasRestaurantContract) {
+      const totalItems = state.foods.reduce((acc, f) => acc + f.quantity, 0);
+      const restContract = await checkRestaurantContract(
+        userId,
+        state.restaurantId,
+        state.restaurant
+      );
+      if (!restContract || Number(restContract.remaining_meals) < totalItems) {
+        state.step = "ask_restaurant_contract";
+        return applyOrPromptRestaurantContract(ctx, state, true);
+      }
     }
 
     state.step = "ask_delivery_contract";
@@ -1610,7 +1788,12 @@ export function handleUserFlow(
     ctx.answerCbQuery().catch(() => {});
     const userId = ctx.from!.id;
     const state = userState.get(userId);
-    if (!state) return;
+    if (!state) {
+      return ctx.reply(
+        "⚠️ Session expired. Please tap *🍽️ Order Food* to start a new order (any approved contract is saved in your account).",
+        { parse_mode: "Markdown" }
+      );
+    }
 
     return applyOrPromptDeliveryContract(ctx, state, true);
   });
@@ -1622,7 +1805,7 @@ export function handleUserFlow(
     if (!state) return;
 
     state.hasDeliveryContract = false;
-    return showOrderSummary(ctx, state);
+    return showOrderSummary(ctx, state, true);
   });
 
   bot.action("continue_no_del_contract", async (ctx) => {
@@ -1632,14 +1815,19 @@ export function handleUserFlow(
     if (!state) return;
 
     state.hasDeliveryContract = false;
-    return showOrderSummary(ctx, state);
+    return showOrderSummary(ctx, state, true);
   });
 
   bot.action("req_del_contract", async (ctx) => {
     ctx.answerCbQuery().catch(() => {});
     const userId = ctx.from!.id;
     const state = userState.get(userId);
-    if (!state) return;
+    if (!state) {
+      return ctx.reply(
+        "⚠️ Session expired. Please tap *🍽️ Order Food* to start a new order.",
+        { parse_mode: "Markdown" }
+      );
+    }
 
     try {
       const existingPending = await hasPendingDeliveryContractRequest(userId);
@@ -1649,9 +1837,11 @@ export function handleUserFlow(
       ]);
 
       if (existingPending) {
-        return ctx.editMessageText(
+        return editOrReplyMarkdown(
+          ctx,
           "⏳ *Your delivery contract request is already pending admin approval.*\n\nOnce approved, tap *Check Approval / Use Contract* below, or continue with normal delivery.",
-          { parse_mode: "Markdown", reply_markup: kb.reply_markup }
+          kb.reply_markup,
+          true
         );
       }
 
@@ -1698,12 +1888,11 @@ export function handleUserFlow(
       }
 
       state.hasDeliveryContract = false;
-      return ctx.editMessageText(
+      return editOrReplyMarkdown(
+        ctx,
         "📩 *Your Delivery Contract Request has been submitted!*\n\nOnce admin approves it (30 deliveries), tap *Check Approval / Use Contract* below, or continue without a contract.",
-        {
-          parse_mode: "Markdown",
-          reply_markup: kb.reply_markup,
-        }
+        kb.reply_markup,
+        true
       );
     } catch (err) {
       console.error("Request delivery contract error:", err);
@@ -1712,7 +1901,7 @@ export function handleUserFlow(
   });
 
   // Display Order Summary
-  async function showOrderSummary(ctx: Context, state: UserState) {
+  async function showOrderSummary(ctx: Context, state: UserState, editExisting = false) {
     const userId = ctx.from!.id;
     if (!state.name || !state.phone || !isValidPhoneNumber(state.phone) || !isValidCustomerName(state.name)) {
       const profRes = await db.execute({
@@ -1733,6 +1922,13 @@ export function handleUserFlow(
       ? 0
       : state.foods.reduce((acc, f) => acc + f.price * f.quantity, 0);
 
+    let foodContractLine = `${foodSubtotal} ETB`;
+    if (state.hasRestaurantContract) {
+      const restContract = await checkRestaurantContract(userId, state.restaurantId, state.restaurant);
+      const remMeals = restContract ? Number(restContract.remaining_meals) : 0;
+      foodContractLine = `🎫 Contract Food (0 ETB)\n📊 Balance: *${remMeals} meals* (${totalItems} items = -${totalItems} meals → *${remMeals - totalItems} remaining after order*)`;
+    }
+
     let deliveryFee = 0;
     let deliveryPricePerFood = 0;
     let deliveryFormatted = "";
@@ -1747,10 +1943,7 @@ export function handleUserFlow(
       const priceInfo = await getApplicableDeliveryPrice(state.campus, state.restaurantId);
       if (!priceInfo) {
         const msg = "⚠️ Normal delivery pricing has not been configured for your selected campus/restaurant. Please contact Admin or support.";
-        if (ctx.callbackQuery) {
-          return ctx.editMessageText(msg, { parse_mode: "Markdown" });
-        }
-        return ctx.reply(msg, { parse_mode: "Markdown" });
+        return editOrReplyMarkdown(ctx, msg, undefined, editExisting);
       }
       deliveryPricePerFood = priceInfo.pricePerFood;
       deliveryFee = totalItems * deliveryPricePerFood;
@@ -1770,22 +1963,12 @@ export function handleUserFlow(
       `🏫 *Campus:* ${formatCampusName(state.campus)}\n` +
       `🏢 *Restaurant:* ${state.restaurant || "N/A"}\n\n` +
       `🍱 *Food Items:*\n${foodItemsFormatted}\n\n` +
-      `🍽️ *Food Total:* ${foodSubtotal} ETB\n\n` +
+      `🍽️ *Food Total:* ${foodContractLine}\n\n` +
       `🚚 *Delivery:*\n${deliveryFormatted}\n\n` +
       `💵 *Grand Total:* ${grandTotal} ETB\n\n` +
       `Please review and confirm your order:`;
 
-    if (ctx.callbackQuery) {
-      await ctx.editMessageText(summaryText, {
-        parse_mode: "Markdown",
-        reply_markup: confirmKeyboard.reply_markup,
-      });
-    } else {
-      await ctx.reply(summaryText, {
-        parse_mode: "Markdown",
-        reply_markup: confirmKeyboard.reply_markup,
-      });
-    }
+    return editOrReplyMarkdown(ctx, summaryText, confirmKeyboard.reply_markup, editExisting);
   }
 
   // Confirm Order Action (with double-click protection)
@@ -1888,10 +2071,16 @@ export function handleUserFlow(
       state.cartFoods = [];
       state.isSubmittingOrder = false;
 
+      let contractNotes = "";
+      if (state.hasRestaurantContract) {
+        const remMealsAfter = txResult.remainingMeals ?? 0;
+        contractNotes += `\n\n🍽️ *Food Contract Used:* ${totalItems} meal units consumed (*${remMealsAfter} meals remaining*).`;
+      }
       if (state.hasDeliveryContract) {
         const remAfter = txResult.remainingDeliveries ?? 0;
-        deliveryContractNote = `\n\n🚚 *Delivery Contract Used:* ${totalItems} delivery units consumed (*${remAfter} deliveries remaining*).`;
+        contractNotes += `\n\n🚚 *Delivery Contract Used:* ${totalItems} delivery units consumed (*${remAfter} deliveries remaining*).`;
       }
+      deliveryContractNote = contractNotes;
 
       try {
         // 4. Notify active campus riders with normalized matching & fallback (Requirement 6 & 7)
@@ -1962,6 +2151,9 @@ export function handleUserFlow(
         }
 
         // 4B. Notify Admins about the new normal order
+        const foodContractLabel = state.hasRestaurantContract
+          ? `Yes (${txResult.remainingMeals ?? 0} remaining)`
+          : "No";
         const deliveryContractLabel = state.hasDeliveryContract
           ? `Yes (${txResult.remainingDeliveries ?? 0} remaining)`
           : "No";
@@ -1972,7 +2164,7 @@ export function handleUserFlow(
           `🏫 <b>Campus:</b> ${escapeHTML(formatCampusName(state.campus))}\n` +
           `🍴 <b>Restaurant:</b> ${escapeHTML(state.restaurant || "N/A")}\n\n` +
           `🍱 <b>Order Summary:</b>\n${itemsListFormatted}\n\n` +
-          `🍽️ <b>Food Contract:</b> ${state.hasRestaurantContract ? "Yes" : "No"}\n` +
+          `🍽️ <b>Food Contract:</b> ${foodContractLabel}\n` +
           `🚚 <b>Delivery Contract:</b> ${deliveryContractLabel}\n\n` +
           `💰 <b>Total Price:</b> ${grandTotal} ETB`;
 

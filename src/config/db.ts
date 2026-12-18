@@ -245,6 +245,9 @@ export async function initDb(targetDb: Client = db, options: InitDbOptions = {})
   try { await targetDb.execute("ALTER TABLE complaints ADD COLUMN status TEXT DEFAULT 'pending'"); } catch(e) {}
   try { await targetDb.execute("ALTER TABLE orders ADD COLUMN delivery_price_per_food REAL DEFAULT 0"); } catch(e) {}
   try { await targetDb.execute("ALTER TABLE contract_requests ADD COLUMN username TEXT"); } catch(e) {}
+  // Heal any exhausted contracts that were left active before automatic deactivation was enforced
+  try { await targetDb.execute("UPDATE restaurant_contracts SET is_active = 0 WHERE is_active = 1 AND remaining_meals <= 0"); } catch(e) {}
+  try { await targetDb.execute("UPDATE delivery_contracts SET is_active = 0 WHERE is_active = 1 AND remaining_deliveries <= 0"); } catch(e) {}
 
   // 1. Seed operational configuration settings (required in all environments)
   await targetDb.execute("INSERT OR IGNORE INTO special_order_settings (key, value) VALUES ('min_delivery_fee', '50')");
